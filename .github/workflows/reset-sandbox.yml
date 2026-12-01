@@ -1,0 +1,160 @@
+name: ☢️ Nuke & Reset Sandbox
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_repo_name:
+        description: 'Type the repository name (e.g. sandbox-nuke) to confirm destruction'
+        required: true
+        type: string
+
+jobs:
+  nuke-sandbox:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      actions: write
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: Verify repository name confirmation
+        env:
+          INPUT_NAME: ${{ github.event.inputs.confirm_repo_name }}
+          ACTUAL_NAME: ${{ github.event.repository.name }}
+        run: |
+          if [ "$INPUT_NAME" != "$ACTUAL_NAME" ]; then
+            echo "❌ Confirmation failed: Expected '${ACTUAL_NAME}', got '${INPUT_NAME}'."
+            echo "Aborting sandbox reset to prevent accidental data loss."
+            exit 1
+          fi
+          echo "✅ Confirmation matched ('${ACTUAL_NAME}'). Proceeding with reset..."
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 1. Close all open PRs and Issues
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          echo "=== Closing open PRs ==="
+          gh pr list --state open --limit 100 --json number --jq '.[].number' 2>/dev/null | while read -r pr; do
+            [ -n "$pr" ] && gh pr close "$pr" --delete-branch 2>/dev/null || true
+          done
+
+          echo "=== Closing open Issues ==="
+          gh issue list --state open --limit 100 --json number --jq '.[].number' 2>/dev/null | while read -r issue; do
+            [ -n "$issue" ] && gh issue close "$issue" 2>/dev/null || true
+          done
+
+      - name: 2. Delete all GitHub Releases & Git Tags
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          echo "=== Deleting GitHub Releases ==="
+          gh release list --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null | while read -r rel; do
+            [ -n "$rel" ] && gh release delete "$rel" --yes --cleanup-tag 2>/dev/null || true
+          done
+
+          echo "=== Deleting remaining remote Git Tags ==="
+          git ls-remote --tags origin 2>/dev/null | awk '{print $2}' | sed 's|refs/tags/||' | grep -v '\^{}' | while read -r tag; do
+            [ -n "$tag" ] && git push origin --delete "$tag" 2>/dev/null || true
+          done
+
+      - name: 3. Delete all remote branches except default branch
+        continue-on-error: true
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set +e
+          echo "=== Deleting non-default branches (keeping ${DEFAULT_BRANCH}) ==="
+          git ls-remote --heads origin 2>/dev/null | awk '{print $2}' | sed 's|refs/heads/||' | while read -r branch; do
+            if [ -n "$branch" ] && [ "$branch" != "$DEFAULT_BRANCH" ]; then
+              echo "Deleting branch: ${branch}"
+              git push origin --delete "$branch" 2>/dev/null || true
+            fi
+          done
+
+      - name: 4. Wipe GHCR packages & versions
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set +e
+          echo "=== Deleting GHCR container package ==="
+          gh api --method DELETE "users/${REPO_OWNER}/packages/container/${REPO_NAME}" 2>/dev/null || \
+            gh api --method DELETE "orgs/${REPO_OWNER}/packages/container/${REPO_NAME}" 2>/dev/null || \
+            echo "No GHCR package found or already clean."
+
+      - name: 5. Clear GitHub Actions caches & old workflow runs
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set +e
+          echo "=== Deleting Actions Caches ==="
+          gh cache list --limit 100 --json id --jq '.[].id' 2>/dev/null | while read -r cid; do
+            [ -n "$cid" ] && gh cache delete "$cid" 2>/dev/null || true
+          done
+
+          echo "=== Deleting past Workflow Runs (except current run) ==="
+          gh run list --limit 100 --json databaseId --jq '.[].databaseId' 2>/dev/null | while read -r rid; do
+            if [ -n "$rid" ] && [ "$rid" != "$CURRENT_RUN_ID" ]; then
+              gh run delete "$rid" 2>/dev/null || true
+            fi
+          done
+
+      - name: 6. Rescue whitelisted files & reset Git history to a clean orphan commit
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # ==========================================
+          # 救出対象ホワイトリスト（ここにあるファイル/フォルダだけ生き残る）
+          # ==========================================
+          WHITELIST=(
+            "README.md"
+            ".github/workflows/reset-sandbox.yml"
+          )
+
+          RESCUE_DIR="/tmp/sandbox_rescue"
+          rm -rf "$RESCUE_DIR"
+          mkdir -p "$RESCUE_DIR"
+
+          # 1. ホワイトリストのファイルを一時退避
+          for item in "${WHITELIST[@]}"; do
+            if [ -e "$item" ]; then
+              mkdir -p "${RESCUE_DIR}/$(dirname "$item")"
+              cp -a "$item" "${RESCUE_DIR}/${item}"
+              echo "Rescued: ${item}"
+            fi
+          done
+
+          # 2. コミット履歴を持たない完全新規の孤児ブランチを作成
+          git checkout --orphan clean-slate
+          git rm -rf . >/dev/null 2>&1 || true
+          find . -maxdepth 1 ! -name '.' ! -name '.git' -exec rm -rf {} +
+
+          # 3. 退避していたホワイトリストのファイルだけを復元
+          if [ -n "$(ls -A "$RESCUE_DIR" 2>/dev/null)" ]; then
+            cp -a "${RESCUE_DIR}/." .
+          fi
+
+          # 4. 初期コミットを作成してデフォルトブランチへ強制プッシュ
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@github.com"
+          git add -A
+          git commit --allow-empty -m "chore: reset sandbox to clean state"
+          git branch -M "$DEFAULT_BRANCH"
+          git push -f origin "$DEFAULT_BRANCH"
+
+          echo "☢️ Sandbox '${{ github.event.repository.name }}' has been completely reset!"
